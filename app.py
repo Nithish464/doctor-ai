@@ -17,22 +17,25 @@ except ImportError:
     VOICE_ENABLED = False
 
 load_dotenv()
-API_KEY = os.getenv("OPENAI_API_KEY")
+
+# ── STEP 2 FIX: Streamlit Cloud secrets support ────────
+try:
+    API_KEY = st.secrets["OPENAI_API_KEY"]
+except Exception:
+    API_KEY = os.getenv("OPENAI_API_KEY", "")
 
 # ═══════════════════════════════════════════════════════
-# PATIENT STORAGE
+# PATIENT STORAGE — STEP 3 FIX: session_state instead of JSON file
 # ═══════════════════════════════════════════════════════
-PATIENTS_FILE = "patients.json"
+
+if "patients_db" not in st.session_state:
+    st.session_state.patients_db = {}
 
 def load_patients():
-    if os.path.exists(PATIENTS_FILE):
-        with open(PATIENTS_FILE, "r") as f:
-            return json.load(f)
-    return {}
+    return st.session_state.get("patients_db", {})
 
 def save_patients(data):
-    with open(PATIENTS_FILE, "w") as f:
-        json.dump(data, f, indent=2)
+    st.session_state.patients_db = data
 
 def get_patient(pid):
     return load_patients().get(pid)
@@ -136,14 +139,12 @@ def idf(symptom):
 # ═══════════════════════════════════════════════════════
 
 def extract_duration(context):
-    """Detect acute vs chronic from context"""
     ctx = context.lower()
     if any(w in ctx for w in ["hour","hours","today","morning","since morning"]):
         return "acute"
     if any(w in ctx for w in ["week","weeks","month","months","year","years","long time"]):
         return "chronic"
     if "day" in ctx or "days" in ctx:
-        # check if few days (acute) or many days
         nums = re.findall(r'\b(\d+)\s*day', ctx)
         if nums and int(nums[0]) <= 3:
             return "acute"
@@ -151,44 +152,33 @@ def extract_duration(context):
     return "unknown"
 
 def extract_severity(context):
-    """Extract numeric severity (1-10) from context"""
     nums = re.findall(r'\b([1-9]|10)\b', context)
     if nums:
         return max(int(n) for n in nums)
     return None
 
 def adjust_scores(scores, context, patient_age=None):
-    """
-    Time-aware + severity-aware + age-aware score adjustment.
-    This is the 10/10 intelligence layer.
-    """
     duration = extract_duration(context)
     severity = extract_severity(context)
     adjusted = {k: v for k, v in scores.items()}
 
     for disease in adjusted:
-
-        # ── TIME LOGIC ──────────────────────────────────
         if duration == "acute":
             if disease == "Dehydration":
-                adjusted[disease] *= 1.35   # short onset → dehydration more likely
+                adjusted[disease] *= 1.35
             if disease == "Diabetes":
-                adjusted[disease] *= 0.80   # diabetes is chronic; acute → less likely
-
+                adjusted[disease] *= 0.80
         elif duration == "chronic":
             if disease == "Diabetes":
-                adjusted[disease] *= 1.30   # weeks/months → diabetes boost
+                adjusted[disease] *= 1.30
             if disease == "Anemia":
-                adjusted[disease] *= 1.20   # anemia develops slowly
+                adjusted[disease] *= 1.20
             if disease == "Dehydration":
-                adjusted[disease] *= 0.75   # dehydration unlikely to last weeks
-
+                adjusted[disease] *= 0.75
         elif duration == "subacute":
-            # 4-7 days: slight boosts
             if disease == "Hypertension":
                 adjusted[disease] *= 1.10
 
-        # ── SEVERITY LOGIC ──────────────────────────────
         if severity is not None:
             if severity >= 8:
                 if disease == "Hypertension":
@@ -196,11 +186,9 @@ def adjust_scores(scores, context, patient_age=None):
                 if disease == "Anemia":
                     adjusted[disease] *= 1.15
             elif severity <= 3:
-                # Mild → less likely to be serious
                 if disease == "Hypertension":
                     adjusted[disease] *= 0.85
 
-        # ── AGE RISK ────────────────────────────────────
         if patient_age:
             if patient_age > 40:
                 if disease == "Hypertension":
@@ -240,7 +228,6 @@ def diagnose(full_context, current_query, patient_age=None):
         scores[disease]  = (score + 1.0) ** 1.2
         matches[disease] = matched
 
-    # ── APPLY 10/10 INTELLIGENCE LAYER ──────────────────
     scores = adjust_scores(scores, full_context, patient_age)
 
     total = sum(scores.values())
@@ -255,9 +242,6 @@ def diagnose(full_context, current_query, patient_age=None):
     return top, matches, probs, scores
 
 def confidence_label(probs, primary):
-    """
-    Realistic confidence — doctors never say 'High' without tests.
-    """
     p = probs.get(primary, 0)
     if p > 75:
         return "🟡 Moderate–High (Lab confirmation needed)"
@@ -377,7 +361,7 @@ def ai_reason_cached(disease, symptoms_tuple):
     return ai_reason(disease, list(symptoms_tuple))
 
 # ═══════════════════════════════════════════════════════
-# DIAGNOSIS REPORT BUILDER — 10/10 VERSION
+# DIAGNOSIS REPORT BUILDER
 # ═══════════════════════════════════════════════════════
 
 def build_diagnosis_reply(top, matches, probs, scores, full_context, mode="doctor"):
@@ -397,7 +381,6 @@ def build_diagnosis_reply(top, matches, probs, scores, full_context, mode="docto
         if len(top) > 1:
             reply += f"There's also a smaller chance it could be **{top[1][0]}** ({probs[top[1][0]]}%).\n\n"
 
-        # Time context in simple language
         if duration == "acute":
             reply += "⏱️ Since your symptoms started recently, it could also be dehydration.\n\n"
         elif duration == "chronic":
@@ -410,7 +393,6 @@ def build_diagnosis_reply(top, matches, probs, scores, full_context, mode="docto
         reply += "⚠️ Please consult a real doctor for final diagnosis."
         return reply
 
-    # ── DOCTOR MODE: Full clinical output ──────────────
     reply  = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
     reply += "🩺 CLINICAL ASSESSMENT\n"
     reply += "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -419,7 +401,6 @@ def build_diagnosis_reply(top, matches, probs, scores, full_context, mode="docto
     reply += f"   Confidence          : {conf}\n"
     reply += f"   Supporting Symptoms : {', '.join(all_matched) if all_matched else 'None confirmed'}\n"
 
-    # Duration & severity context
     dur_str = {"acute": "Acute (< 3 days)", "subacute": "Subacute (few days)", "chronic": "Chronic (weeks+)", "unknown": "Unknown"}.get(duration, "Unknown")
     reply += f"   Duration Profile    : {dur_str}\n"
     if severity:
@@ -429,30 +410,25 @@ def build_diagnosis_reply(top, matches, probs, scores, full_context, mode="docto
         alt, _ = top[1]
         reply += f"\n⚠️  Differential Dx    : {alt} ({probs[alt]}%)\n"
 
-    # Probability breakdown with thicker bars
     reply += "\n📊 Probability Breakdown:\n"
     for d, p in sorted(probs.items(), key=lambda x: x[1], reverse=True):
         filled = int(p / 5)
         bar    = "█" * filled + "░" * (20 - filled)
         reply += f"  {d:<15} {bar} {p}%\n"
 
-    # Clinical insight
     insight = ai_reason_cached(primary, tuple(all_matched))
     reply  += f"\n💡 Clinical Insight:\n   {insight}\n"
 
-    # ── UNCERTAINTY NOTE (10/10 differentiator) ────────
     reply += "\n⚠️  Medical Note:\n"
     reply += "   Symptom overlap exists between similar conditions.\n"
     reply += "   Probability scores are indicative — NOT diagnostic.\n"
     reply += "   Lab confirmation is required before any treatment decision.\n"
 
-    # Time-based clinical note
     if duration == "acute":
         reply += "\n🕒 Temporal Note: Acute onset (< 3 days) — Dehydration and acute infections are higher priority differentials.\n"
     elif duration == "chronic":
         reply += "\n🕒 Temporal Note: Chronic presentation — Metabolic and systemic conditions (e.g., Diabetes, Anemia) are more clinically significant.\n"
 
-    # Differential reasoning
     reply += "\n🔍 Differential Reasoning:\n"
     for d in disease_map:
         if d == primary:
@@ -904,7 +880,6 @@ elif st.session_state.ui_mode == "chat" and st.session_state.active_pid:
     )
     st.markdown("---")
 
-    # Chat display
     chat_container = st.container()
     with chat_container:
         for role, msg in visit["chat"]:
@@ -915,7 +890,6 @@ elif st.session_state.ui_mode == "chat" and st.session_state.active_pid:
             else:
                 st.markdown(f'<div class="chat-bot">📋 {msg}</div>', unsafe_allow_html=True)
 
-    # Input area
     if visit["phase"] != "done":
         col_i, col_v, col_b = st.columns([5, 1, 1])
 
@@ -942,7 +916,6 @@ elif st.session_state.ui_mode == "chat" and st.session_state.active_pid:
         with col_b:
             send = st.button("Send", use_container_width=True)
 
-        # ── PROCESS INPUT ──────────────────────────────────
         if send and user_input.strip():
             q = normalize(user_input)
             visit["chat"].append(("user", user_input))
@@ -952,7 +925,6 @@ elif st.session_state.ui_mode == "chat" and st.session_state.active_pid:
             user_lower = user_input.lower().strip()
             last_probes = visit.get("last_q_probes", [])
 
-            # YES/NO handling — deduplicated
             if any(w in user_lower for w in yes_words) and last_probes:
                 for probe in last_probes:
                     if probe not in visit["context"]:
@@ -963,7 +935,6 @@ elif st.session_state.ui_mode == "chat" and st.session_state.active_pid:
                     if tag not in visit["context"]:
                         visit["context"] += " " + tag
 
-            # Deduplicated context update
             for word in q.split():
                 if word not in visit["context"]:
                     visit["context"] += " " + word
@@ -971,7 +942,6 @@ elif st.session_state.ui_mode == "chat" and st.session_state.active_pid:
             full_context = visit["context"].strip()
             phase        = visit["phase"]
 
-            # ── Determine dynamic max probe questions ──────
             top_for_check, _, probs_for_check, _ = diagnose(full_context, q, rec["age"])
             ambiguous_now = is_ambiguous(probs_for_check, top_for_check)
             max_probes    = BASE_MAX_PROBE_QUESTIONS + (2 if ambiguous_now else 0)
@@ -1026,7 +996,6 @@ elif st.session_state.ui_mode == "chat" and st.session_state.active_pid:
                     visit["chat"].append(("bot", reply))
                     visit["diagnosis"] = top[0][0]
                     visit["phase"]     = "done"
-                    # Visual success indicator
                     st.success(f"✅ Final Diagnosis: {top[0][0]}")
                 else:
                     lead = ""
@@ -1053,7 +1022,6 @@ elif st.session_state.ui_mode == "chat" and st.session_state.active_pid:
             st.rerun()
 
     else:
-        # ── Session done ─────────────────────────────────
         if visit.get("diagnosis"):
             st.success(f"✅ Final Diagnosis: {visit['diagnosis']}")
 
